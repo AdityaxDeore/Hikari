@@ -93,6 +93,25 @@ class Character:
     default_language: str | None = None
 
 
+@dataclass
+class _PendingConfirm:
+    """One `act` call waiting for the app's yes/no (Hub.tool_calls).
+
+    The app shows one dialog at a time and starts its 60 s countdown when a request reaches the
+    front of its queue, so `deadline` restarts when the dialog ahead of this one is answered
+    (Hub.on_tool_confirm) instead of running from spawn. Only later-spawned requests count as
+    successors — spawn order is queue order — so an answer never extends a call the app is no
+    longer showing (its answer was lost, or its queue was dropped on disconnect). `changed`
+    wakes the waiter to re-read these fields.
+    """
+
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    seq: int = 0  # spawn order across all confirms; the app answers front-first, in this order
+    answered: bool = False
+    approved: bool = False
+    deadline: float = 0.0  # monotonic seconds; once past, the request is expired for good
+
+
 class Hub:
     def __init__(self, cfg: Config, engines: Engines, recording: Recording | None = None) -> None:
         self.cfg = cfg
@@ -113,7 +132,8 @@ class Hub:
         self.mood = MoodEngine()
         self._rest_task: asyncio.Task | None = None
         # Agent tools (tools.py): calls waiting for the user's yes in the app, running timers, background tool work.
-        self._confirms: dict[str, asyncio.Future[bool]] = {}
+        self._confirms: dict[str, _PendingConfirm] = {}
+        self._confirm_seq = 0
         self._timers: dict[str, asyncio.Task] = {}
         self._tool_tasks: set[asyncio.Task] = set()
         # She speaks first now and then (proactive.py): a welcome back, a check-in after a long quiet.
@@ -571,7 +591,7 @@ class Hub:
 
     # ---------- agent tools ----------
 
-    CONFIRM_WAIT_S = 75.0  # the app's dialog gives up (and denies) after 60 s; this only covers a lost answer
+    CONFIRM_WAIT_S = 75.0  # 60 s from front-of-queue in the app, plus cover for a lost answer
     RING_WAIT_S = 60.0  # a timer that rings mid-reply waits for her to finish, up to this long
 
     def _spawn(self, coro) -> asyncio.Task:
@@ -605,22 +625,56 @@ class Hub:
             if call.tier == "read":
                 await self._run_tool(call, requester, turn_id)
             else:
-                self._confirms[call.call_id] = asyncio.get_running_loop().create_future()
+                self._confirm_seq += 1
+                self._confirms[call.call_id] = _PendingConfirm(
+                    seq=self._confirm_seq, deadline=time.monotonic() + self.CONFIRM_WAIT_S
+                )
                 self._spawn(self._after_confirm(call, requester, turn_id))
         return found.notes
 
     def on_tool_confirm(self, call_id: str, approved: bool) -> None:
-        """The user answered a confirm dialog; "*" (the panic hotkey) refuses everything still waiting."""
+        """The user answered a confirm dialog; "*" (the panic hotkey) refuses everything still waiting.
+
+        Answering one dialog puts the next waiting request at the front of the app's queue, where
+        its 60 s countdown starts — so that request's successors get a fresh wait from now (#128:
+        running each wait from spawn denied queued dialogs mid-countdown). Two bounds keep this
+        honest: only requests spawned after the answered one are renewed (an earlier call whose
+        answer was lost, or whose queue the app dropped on disconnect, expires on its own wait
+        instead of being extended by unrelated dialogs), and a request already past its deadline
+        is never settled or renewed — expiry is terminal, however the waiter is scheduled.
+        """
+        now = time.monotonic()
         targets = list(self._confirms.values()) if call_id == "*" else [self._confirms.get(call_id)]
-        for fut in targets:
-            if fut is not None and not fut.done():
-                fut.set_result(approved and call_id != "*")
+        answered_seq: int | None = None
+        for pending in targets:
+            if pending is not None and not pending.answered and now < pending.deadline:
+                pending.answered = True
+                pending.approved = approved and call_id != "*"
+                pending.changed.set()
+                answered_seq = pending.seq if answered_seq is None else max(answered_seq, pending.seq)
+        if answered_seq is not None:  # the queue just advanced: restart the wait for its successors
+            deadline = now + self.CONFIRM_WAIT_S
+            for pending in self._confirms.values():
+                if not pending.answered and pending.seq > answered_seq and now < pending.deadline:
+                    pending.deadline = deadline
+                    pending.changed.set()
 
     async def _after_confirm(self, call: Call, requester: Client | None, turn_id: str | None) -> None:
+        pending = self._confirms[call.call_id]
+        approved = False
         try:
-            approved = await asyncio.wait_for(self._confirms[call.call_id], self.CONFIRM_WAIT_S)
-        except TimeoutError:
-            approved = False
+            while True:
+                pending.changed.clear()
+                if pending.answered:
+                    approved = pending.approved
+                    break
+                remaining = pending.deadline - time.monotonic()
+                if remaining <= 0:  # no answer within the wait: refused, like the app's own timeout
+                    break
+                try:
+                    await asyncio.wait_for(pending.changed.wait(), remaining)
+                except TimeoutError:
+                    pass  # loop re-reads the deadline, which an answer may have pushed out
         finally:
             self._confirms.pop(call.call_id, None)
         if not approved:
