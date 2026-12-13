@@ -68,6 +68,8 @@ cargo fmt --check --manifest-path apps/desktop/src-tauri/Cargo.toml
 cargo clippy --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
 ```
 
+When reporting test results in your pull request, distinguish browser-preview checks from native macOS checks. The browser preview uses sample data and does not verify native window behavior or the local voice pipeline. If you did not run the native app, say so in the verification notes.
+
 ## Open a pull request
 
 1. Push your branch and open a pull request against `main`.
