@@ -167,6 +167,14 @@ export const APP_SCREENS: AppScreen[] = [
   { id: 'onboarding', title: 'Welcome', detail: 'A first-run guide: choose a character, grant permissions with live status, and learn push to talk.', image: '/media/app-onboarding.webp', width: 1520, height: 1120 },
 ];
 
+export const PHONE_CHAT = {
+  title: 'Chat from your phone.',
+  detail:
+    'Message her on WhatsApp or Telegram — text or voice notes — and she answers with the same memory, from her brain running on your own Mac. That means your Mac has to be on and online: there is no cloud service and no hosted bot, and you set up your own bot or number.',
+  href: 'https://github.com/JayDev-27/Hikari/blob/main/core/README.md#messaging-bridge-whatsapp-telegram',
+  linkLabel: 'Set up the phone bridge',
+};
+
 export const GITHUB_REPO_URL = 'https://github.com/JayDev-27/Hikari';
 export const GITHUB_RELEASES_URL = 'https://github.com/JayDev-27/Hikari/releases';
 
